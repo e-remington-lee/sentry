@@ -80,11 +80,11 @@ class TestProcessWorkflows(BaseWorkflowTest):
             workflow=workflow,
         )
 
-        triggered_workflows = process_workflows(self.event_data)
+        triggered_workflows = process_workflows(self.event_data, FROZEN_TIME)
         assert triggered_workflows == {self.error_workflow}
 
     def test_error_event(self) -> None:
-        triggered_workflows = process_workflows(self.event_data)
+        triggered_workflows = process_workflows(self.event_data, FROZEN_TIME)
         assert triggered_workflows == {self.error_workflow}
 
     @patch("sentry.workflow_engine.processors.workflow.filter_recently_fired_workflow_actions")
@@ -132,7 +132,7 @@ class TestProcessWorkflows(BaseWorkflowTest):
         assert self.event_data.group_state
         self.event_data.group_state["is_new"] = True
 
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         mock_filter.assert_called_with({workflow_filters}, self.event_data)
 
@@ -179,14 +179,14 @@ class TestProcessWorkflows(BaseWorkflowTest):
             workflow=mismatched_env_workflow,
         )
 
-        triggered_workflows = process_workflows(self.event_data)
+        triggered_workflows = process_workflows(self.event_data, FROZEN_TIME)
         assert triggered_workflows == {self.error_workflow, matching_env_workflow}
 
     def test_issue_occurrence_event(self) -> None:
         issue_occurrence = self.build_occurrence(evidence_data={"detector_id": self.detector.id})
         self.group_event.occurrence = issue_occurrence
 
-        triggered_workflows = process_workflows(self.event_data)
+        triggered_workflows = process_workflows(self.event_data, FROZEN_TIME)
         assert triggered_workflows == {self.workflow}
 
     def test_regressed_event(self) -> None:
@@ -204,7 +204,7 @@ class TestProcessWorkflows(BaseWorkflowTest):
             workflow=workflow,
         )
 
-        triggered_workflows = process_workflows(self.event_data)
+        triggered_workflows = process_workflows(self.event_data, FROZEN_TIME)
         assert triggered_workflows == {self.error_workflow, workflow}
 
     @patch("sentry.utils.metrics.incr")
@@ -212,7 +212,7 @@ class TestProcessWorkflows(BaseWorkflowTest):
     def test_no_detector(self, mock_logger: MagicMock, mock_incr: MagicMock) -> None:
         self.group_event.occurrence = self.build_occurrence(evidence_data={})
 
-        triggered_workflows = process_workflows(self.event_data)
+        triggered_workflows = process_workflows(self.event_data, FROZEN_TIME)
 
         assert not triggered_workflows
 
@@ -230,7 +230,7 @@ class TestProcessWorkflows(BaseWorkflowTest):
     @patch("sentry.workflow_engine.processors.workflow.logger")
     def test_no_environment(self, mock_logger: MagicMock, mock_incr: MagicMock) -> None:
         Environment.objects.all().delete()
-        triggered_workflows = process_workflows(self.event_data)
+        triggered_workflows = process_workflows(self.event_data, FROZEN_TIME)
 
         assert not triggered_workflows
 
@@ -247,13 +247,13 @@ class TestProcessWorkflows(BaseWorkflowTest):
     def test_no_metrics_triggered(self, mock_logger: MagicMock, mock_incr: MagicMock) -> None:
         self.event_data.event.project_id = 0
 
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
         mock_incr.assert_called_once_with("workflow_engine.detectors.error")
         mock_logger.exception.assert_called_once()
 
     @patch("sentry.utils.metrics.incr")
     def test_metrics_with_workflows(self, mock_incr: MagicMock) -> None:
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         mock_incr.assert_any_call(
             "workflow_engine.process_workflows",
@@ -263,7 +263,7 @@ class TestProcessWorkflows(BaseWorkflowTest):
 
     @patch("sentry.utils.metrics.incr")
     def test_metrics_triggered_workflows(self, mock_incr: MagicMock) -> None:
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         mock_incr.assert_any_call(
             "workflow_engine.process_workflows.triggered_workflows",
@@ -287,20 +287,27 @@ class TestEvaluateWorkflowTriggers(BaseWorkflowTest):
             occurrence=occurrence,
         )
         self.event_data = WorkflowEventData(event=self.group_event, group=self.group)
+        self.event_start_time = timezone.now()
 
     def test_workflow_trigger(self) -> None:
-        triggered_workflows, _ = evaluate_workflow_triggers({self.workflow}, self.event_data)
+        triggered_workflows, _ = evaluate_workflow_triggers(
+            {self.workflow}, self.event_data, self.event_start_time
+        )
         assert triggered_workflows == {self.workflow}
 
     def test_workflow_trigger__no_conditions(self) -> None:
         assert self.workflow.when_condition_group
         self.workflow.when_condition_group.conditions.all().delete()
 
-        triggered_workflows, _ = evaluate_workflow_triggers({self.workflow}, self.event_data)
+        triggered_workflows, _ = evaluate_workflow_triggers(
+            {self.workflow}, self.event_data, self.event_start_time
+        )
         assert triggered_workflows == {self.workflow}
 
     def test_no_workflow_trigger(self) -> None:
-        triggered_workflows, _ = evaluate_workflow_triggers(set(), self.event_data)
+        triggered_workflows, _ = evaluate_workflow_triggers(
+            set(), self.event_data, self.event_start_time
+        )
         assert not triggered_workflows
 
     def test_workflow_many_filters(self) -> None:
@@ -314,7 +321,9 @@ class TestEvaluateWorkflowTriggers(BaseWorkflowTest):
             condition_result=75,
         )
 
-        triggered_workflows, _ = evaluate_workflow_triggers({self.workflow}, self.event_data)
+        triggered_workflows, _ = evaluate_workflow_triggers(
+            {self.workflow}, self.event_data, self.event_start_time
+        )
         assert triggered_workflows == {self.workflow}
 
     def test_workflow_filtered_out(self) -> None:
@@ -327,13 +336,15 @@ class TestEvaluateWorkflowTriggers(BaseWorkflowTest):
             comparison=self.detector.id + 1,
         )
 
-        triggered_workflows, _ = evaluate_workflow_triggers({self.workflow}, self.event_data)
+        triggered_workflows, _ = evaluate_workflow_triggers(
+            {self.workflow}, self.event_data, self.event_start_time
+        )
         assert not triggered_workflows
 
     def test_many_workflows(self) -> None:
         workflow_two, _, _, _ = self.create_detector_and_workflow(name_prefix="two")
         triggered_workflows, _ = evaluate_workflow_triggers(
-            {self.workflow, workflow_two}, self.event_data
+            {self.workflow, workflow_two}, self.event_data, self.event_start_time
         )
 
         assert triggered_workflows == {self.workflow, workflow_two}
@@ -353,7 +364,7 @@ class TestEvaluateWorkflowTriggers(BaseWorkflowTest):
         )
 
         triggered_workflows, queue_items_by_workflow_id = evaluate_workflow_triggers(
-            {self.workflow}, self.event_data
+            {self.workflow}, self.event_data, self.event_start_time
         )
         # no workflows are triggered because the slow conditions need to be evaluated
         assert triggered_workflows == set()
@@ -386,7 +397,7 @@ class TestEvaluateWorkflowTriggers(BaseWorkflowTest):
             group=self.group,
         )
         triggered_workflows, queue_items_by_workflow_id = evaluate_workflow_triggers(
-            {self.workflow}, self.event_data
+            {self.workflow}, self.event_data, self.event_start_time
         )
 
         # no workflows are triggered because the slow conditions need to be evaluated
@@ -433,10 +444,12 @@ class TestWorkflowEnqueuing(BaseWorkflowTest):
             condition_result=True,
         )
 
-        triggered_workflows, _ = evaluate_workflow_triggers({self.workflow}, self.event_data)
+        triggered_workflows, _ = evaluate_workflow_triggers(
+            {self.workflow}, self.event_data, FROZEN_TIME
+        )
         assert not triggered_workflows
 
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         project_ids = buffer.backend.get_sorted_set(
             WORKFLOW_ENGINE_BUFFER_LIST_KEY, 0, self.buffer_timestamp
@@ -464,10 +477,12 @@ class TestWorkflowEnqueuing(BaseWorkflowTest):
             condition_result=True,
         )
 
-        triggered_workflows, _ = evaluate_workflow_triggers({self.workflow}, self.event_data)
+        triggered_workflows, _ = evaluate_workflow_triggers(
+            {self.workflow}, self.event_data, FROZEN_TIME
+        )
         assert not triggered_workflows
 
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         project_ids = buffer.backend.get_sorted_set(
             WORKFLOW_ENGINE_BUFFER_LIST_KEY, 0, self.buffer_timestamp
@@ -492,7 +507,7 @@ class TestWorkflowEnqueuing(BaseWorkflowTest):
         )
 
         triggered_workflows, queue_items_by_workflow_id = evaluate_workflow_triggers(
-            {self.workflow}, self.event_data
+            {self.workflow}, self.event_data, FROZEN_TIME
         )
         assert triggered_workflows == {self.workflow}
         assert not queue_items_by_workflow_id
@@ -519,7 +534,7 @@ class TestWorkflowEnqueuing(BaseWorkflowTest):
         )
 
         triggered_workflows, queue_items_by_workflow_id = evaluate_workflow_triggers(
-            {self.workflow}, self.event_data
+            {self.workflow}, self.event_data, FROZEN_TIME
         )
         assert not triggered_workflows
         assert not queue_items_by_workflow_id
@@ -547,7 +562,7 @@ class TestWorkflowEnqueuing(BaseWorkflowTest):
             condition_result=True,
         )
 
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         project_ids = buffer.backend.get_sorted_set(
             WORKFLOW_ENGINE_BUFFER_LIST_KEY, 0, self.buffer_timestamp
@@ -574,7 +589,7 @@ class TestWorkflowEnqueuing(BaseWorkflowTest):
             condition_result=True,
         )
 
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         project_ids = buffer.backend.get_sorted_set(
             WORKFLOW_ENGINE_BUFFER_LIST_KEY, 0, self.buffer_timestamp
@@ -584,7 +599,7 @@ class TestWorkflowEnqueuing(BaseWorkflowTest):
         # enqueue if the tag condition is met
         tag_condition.update(comparison={"key": "level", "value": "error", "match": "eq"})
 
-        process_workflows(self.event_data)
+        process_workflows(self.event_data, FROZEN_TIME)
 
         project_ids = buffer.backend.get_sorted_set(
             WORKFLOW_ENGINE_BUFFER_LIST_KEY, 0, self.buffer_timestamp
@@ -613,7 +628,7 @@ class TestEvaluateWorkflowActionFilters(BaseWorkflowTest):
     @patch("sentry.utils.metrics.incr")
     def test_metrics_issue_dual_processing_metrics(self, mock_incr: MagicMock) -> None:
         with self.tasks():
-            process_workflows(self.event_data)
+            process_workflows(self.event_data, FROZEN_TIME)
         mock_incr.assert_any_call(
             "workflow_engine.tasks.trigger_action_task_started",
             tags={
@@ -625,7 +640,7 @@ class TestEvaluateWorkflowActionFilters(BaseWorkflowTest):
 
     def test_basic__no_filter(self) -> None:
         triggered_action_filters, _ = evaluate_workflows_action_filters(
-            {self.workflow}, self.event_data, {}
+            {self.workflow}, self.event_data, {}, FROZEN_TIME
         )
         assert set(triggered_action_filters) == {self.action_group}
 
@@ -638,7 +653,7 @@ class TestEvaluateWorkflowActionFilters(BaseWorkflowTest):
         )
 
         triggered_action_filters, _ = evaluate_workflows_action_filters(
-            {self.workflow}, self.event_data, {}
+            {self.workflow}, self.event_data, {}, FROZEN_TIME
         )
         assert set(triggered_action_filters) == {self.action_group}
 
@@ -651,7 +666,7 @@ class TestEvaluateWorkflowActionFilters(BaseWorkflowTest):
         )
 
         triggered_action_filters, _ = evaluate_workflows_action_filters(
-            {self.workflow}, self.event_data, {}
+            {self.workflow}, self.event_data, {}, FROZEN_TIME
         )
         assert not triggered_action_filters
 
@@ -673,7 +688,7 @@ class TestEvaluateWorkflowActionFilters(BaseWorkflowTest):
         self.action_group.save()
 
         triggered_action_filters, _ = evaluate_workflows_action_filters(
-            {self.workflow}, self.event_data, {}
+            {self.workflow}, self.event_data, {}, FROZEN_TIME
         )
 
         assert self.action_group.conditions.count() == 2
@@ -711,7 +726,9 @@ class TestEvaluateWorkflowActionFilters(BaseWorkflowTest):
         )
 
         # Evaluate the workflow actions with a slow condition
-        _, queue_items = evaluate_workflows_action_filters({self.workflow}, self.event_data, {})
+        _, queue_items = evaluate_workflows_action_filters(
+            {self.workflow}, self.event_data, {}, FROZEN_TIME
+        )
 
         # ensure we do not enqueue slow condition evaluation
         assert not queue_items
@@ -730,7 +747,7 @@ class TestEvaluateWorkflowActionFilters(BaseWorkflowTest):
         }
 
         triggered_action_filters, queue_items = evaluate_workflows_action_filters(
-            set(), self.event_data, queue_items_by_workflow_id
+            set(), self.event_data, queue_items_by_workflow_id, FROZEN_TIME
         )
         assert not triggered_action_filters
 
@@ -817,7 +834,6 @@ class TestEnqueueWorkflows(BaseWorkflowTest):
             type=Condition.EVENT_FREQUENCY_COUNT,
             comparison={"interval": "1d", "value": 7},
         )
-        start_ts = current_time - timedelta(seconds=1)
         enqueue_workflows(
             {
                 self.workflow: DelayedWorkflowItem(
@@ -827,7 +843,6 @@ class TestEnqueueWorkflows(BaseWorkflowTest):
                     [self.slow_workflow_filter_group.id, slow_workflow_filter_group_2.id],
                     [self.workflow_filter_group.id, workflow_filter_group_2.id],
                     timestamp=current_time,
-                    start_timestamp=start_ts,
                 )
             }
         )
@@ -847,7 +862,6 @@ class TestEnqueueWorkflows(BaseWorkflowTest):
                         "event_id": self.event.event_id,
                         "occurrence_id": self.group_event.occurrence_id,
                         "timestamp": current_time,
-                        "start_timestamp": start_ts,
                     }
                 )
             },
